@@ -77,10 +77,70 @@ the edited names).
 "Earlier, taught" is a sample of 1,000 facts learned before the last thousand. The run continues to 20,000 facts
 (record in `results/stream_q08/results.json`); this table grows as it does.
 
+### Qwen3.5-0.8B: 10,000-fact stream and 4-way LoRA comparison
+
+Dedicated RTX PRO 6000 Blackwell (96 GB), pre-screened 50,000-row stream from `lukasthede/WikiBigEdit` (57,344
+screened, 4,790 already known, 291 locality questions; base WikiText PPL 28.89, base MMLU 48.25%). Strict 1-by-1
+Sthiti (`v2.1.0`, 20 steps) stopped at 10,000 facts (record in `results/10k_q08/sthiti_results.json`):
+
+| facts | taught | rephrased | persona | earlier, taught | unrelated kept | unchanged | s per fact | added neurons per layer |
+|---|---|---|---|---|---|---|---|---|
+| 1,000 | 58.5% | 48.6% | 25.1% | | 94.2% | 88.0% | 1.01 | 1,952 |
+| 2,000 | 61.0% | 50.6% | 23.8% | 57.5% | 94.5% | 89.7% | 0.92 | 3,812 |
+| 3,000 | 63.9% | 52.0% | 29.7% | 58.4% | 93.1% | 85.6% | 0.92 | 5,954 |
+| 4,000 | 57.8% | 46.0% | 22.6% | 61.5% | 92.4% | 86.6% | 0.90 | 7,442 |
+| 5,000 | 53.5% | 44.3% | 24.8% | 58.6% | 91.4% | 85.6% | 0.93 | 9,302 |
+| 6,000 | 53.9% | 38.6% | 18.7% | 49.3% | 71.5% | 59.5% | 0.91 | 11,626 |
+| 7,000 | 57.2% | 35.2% | 18.3% | 49.5% | 72.2% | 58.1% | 0.90 | 11,626 |
+| 8,000 | 64.5% | 39.7% | 21.5% | 51.2% | 71.1% | 56.4% | 0.88 | 14,532 |
+| 9,000 | 62.4% | 33.1% | 16.2% | 50.0% | 68.0% | 54.3% | 0.87 | 14,532 |
+| 10,000 | 59.2% | 32.5% | 14.7% | 53.9% | 72.2% | 58.4% | 0.86 | 18,164 |
+
+WikiText PPL / MMLU: 29.04 / 48.0% at 5,000 facts and 29.13 / 47.5% at 10,000 facts (base 28.89 / 48.25%).
+The drop between 5,000 and 6,000 was caused by row #5483 (`subject = "What"`, matching 123/291 locality questions) plus
+four other function-word subjects (`"By"`, `"Where"`, `"Who"`, `"for"`). Forgetting those five subjects on the saved
+10,000-fact checkpoint restored unrelated kept from 72.2% to **87.6%** (unchanged 58.4% to **84.2%**), WikiText PPL
+to **29.11**, and MMLU to **48.25%** (0.0% drop from base; record in `results/10k_q08/common_words_10k.json`).
+
+Head-to-head against three continual LoRA baselines (`r=16, alpha=32, per=50, epochs=10, bs=16`) on the identical
+10,000-fact stream (`results/10k_q08/compare_q08_10k.md`):
+
+| method (at 10,000 facts) | taught | rephrased | persona | earlier, taught | unrelated kept | unchanged | WikiText PPL | MMLU | s per fact |
+|---|---|---|---|---|---|---|---|---|---|
+| base `Qwen3.5-0.8B` | | | | | 100.0% | 100.0% | 28.89 | 48.3% | |
+| Sthiti (`v2.1.0`, raw) | 59.2% | 32.5% | 14.7% | 53.9% | 72.2% | 58.4% | **29.13** | 47.5% | 0.86 |
+| Sthiti (-5 function words) | 31.1%* | 26.3%* | | 51.4% | **87.6%** | **84.2%** | **29.11** | **48.3%** | 0.86 |
+| LoRA (`lr=2e-4, replay=0`) | 17.4% | 11.4% | 7.3% | 3.0% | 10.0% | 0.0% | 42,644.70 | 22.8% | 0.09 |
+| LoRA (`lr=2e-5, replay=0`) | 39.2% | 22.8% | 9.8% | 14.0% | 37.8% | 0.0% | 46.03 | 33.5% | 0.08 |
+| LoRA (`lr=2e-4, replay=16`) | **93.1%** | **78.0%** | **43.6%** | **89.4%** | 43.6% | 0.0% | 337.39 | 23.8% | 0.08 |
+
+\*Retroactively forgetting `"What"` after 10,000 facts lowers the 9K-10K window because rows 5,484-10,000 were fitted
+on top of the active `"What"` residual; refusing function words before fitting (`v2.1.1`) avoids that coupling.
+
+### Qwen3.5-4B: WikiBigEdit stream (in progress, 5,000 / 10,000)
+
+Same setup on `Qwen/Qwen3.5-4B` (57,344 screened, 4,987 already known, 623 locality questions; base WikiText PPL 16.08,
+base MMLU 70.75%; record in `results/stream_q4b/results.json`):
+
+| facts | taught | rephrased | persona | earlier, taught | unrelated kept | unchanged | s per fact | added neurons per layer |
+|---|---|---|---|---|---|---|---|---|
+| 1,000 | 70.8% | 50.6% | 25.7% | | 98.6% | 94.4% | 2.43 | 1,952 |
+| 2,000 | 71.7% | 48.6% | 22.8% | 70.5% | 99.0% | 94.5% | 2.40 | 3,812 |
+| 3,000 | 71.0% | 52.2% | 27.0% | 71.0% | 97.9% | 93.7% | 2.40 | 5,954 |
+| 4,000 | 65.9% | 48.4% | 23.4% | 69.6% | 98.4% | 93.6% | 2.78 | 7,442 |
+| 5,000 | 63.5% | 44.3% | 23.0% | 70.1% | 97.8% | 93.6% | 3.01 | 9,302 |
+
+At 5,000 facts, WikiText PPL is **16.0767** (base 16.0789) and MMLU is **70.75%** (base 70.75%, 0.00% drop), with only
+26 / 4,092 subjects switched off (0.64%). This table continues to 10,000 facts alongside the same three LoRA baselines.
+
 ## Files
 
 - `run_checks.py`: parity, save and load, learning without an answer key, and moving facts to Qwen3.5-4B.
 - `run_stream.py`: the WikiBigEdit stream, checkpointed with `save_pretrained` and resumable.
+- `run_lora_stream.py`: continual LoRA runner sharing `rows.jsonl` and `locality.json` with `run_stream.py`.
+- `compare_streams.py`: generates side-by-side Markdown comparison tables from multiple `results.json` files.
 - `verify_reload.py`: a stream's final checkpoint loaded in a fresh process answers as the model that learned it.
 - `results/checks/results.json`: parity, reload, no answer key and the 4B.
-- `results/stream_q08/results.json`: the WikiBigEdit stream so far, with the time of every fact.
+- `results/stream_q08/results.json`: the upstream WikiBigEdit stream so far, with the time of every fact.
+- `results/10k_q08/`: completed 10,000-fact 4-way `Qwen3.5-0.8B` records (`sthiti`, `lora_2e4`, `lora_2e5`, `lora_replay16`, `compare_q08_10k.md`, `common_words_10k.json`).
+- `results/stream_q4b/results.json`: `Qwen3.5-4B` WikiBigEdit stream so far (5,000 / 10,000).
