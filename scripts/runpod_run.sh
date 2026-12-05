@@ -60,9 +60,9 @@ if [ "$METHOD" = "lora" ]; then
     --n "$TOTAL" \
     --stop_at "$STOP_AT" \
     --per "${BATCH:-50}" \
-    --epochs "${EPOCHS:-5}" \
+    --epochs "${EPOCHS:-10}" \
     --bs "${BS:-16}" \
-    --lr "${LR:-2e-5}" \
+    --lr "${LR:-2e-4}" \
     --replay "$REPLAY" \
     --eval_batch "${EVAL_BATCH:-64}" \
     --eval_every 1000 \
