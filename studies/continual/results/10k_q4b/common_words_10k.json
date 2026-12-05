@@ -1,0 +1,47 @@
+{
+  "facts_learned": 10000,
+  "function_words_found": [
+    "By",
+    "What",
+    "Where",
+    "Who",
+    "for"
+  ],
+  "before": {
+    "locality_kept": 0.7159,
+    "locality_unchanged": 0.5393,
+    "window_taught": 0.751,
+    "window_rephrase": 0.417,
+    "earlier_taught": 0.678,
+    "earlier_rephrase": 0.478,
+    "general": {
+      "wikitext_ppl": 16.1552,
+      "mmlu": 0.7075
+    }
+  },
+  "after_forget_What": {
+    "locality_kept": 0.9743,
+    "locality_unchanged": 0.9197,
+    "window_taught": 0.481,
+    "window_rephrase": 0.293,
+    "earlier_taught": 0.605,
+    "earlier_rephrase": 0.4284,
+    "general": {
+      "wikitext_ppl": 16.1427,
+      "mmlu": 0.7075
+    }
+  },
+  "after_forget_all": {
+    "locality_kept": 0.9663,
+    "locality_unchanged": 0.9165,
+    "window_taught": 0.406,
+    "window_rephrase": 0.275,
+    "earlier_taught": 0.585,
+    "earlier_rephrase": 0.4184,
+    "general": {
+      "wikitext_ppl": 16.1411,
+      "mmlu": 0.7075
+    }
+  },
+  "elapsed_seconds": 156.8
+}
