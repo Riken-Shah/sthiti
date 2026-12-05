@@ -22,12 +22,12 @@ python3 -c "import torch; print('torch:', torch.__version__, 'cuda:', torch.vers
 echo "torch==$(python3 -c 'import torch; print(torch.__version__)')" > /tmp/constraints.txt
 
 echo "=== Installing sthiti + serve/eval deps + peft + flash-linear-attention ==="
-python3 -m pip install -q --upgrade pip
-python3 -m pip install -q -c /tmp/constraints.txt -e "$REPO_DIR[serve,test]" huggingface_hub hf_xet peft
+PIP="python3 -m pip install -q --break-system-packages"
+$PIP -c /tmp/constraints.txt -e "$REPO_DIR[serve,test]" huggingface_hub hf_xet peft
 
 # Fast linear-attention kernels for Qwen3.5 (required for full GPU speed)
-python3 -m pip install -q -c /tmp/constraints.txt "flash-linear-attention" || \
-  python3 -m pip install -q -c /tmp/constraints.txt "fla-core==0.5.0" "flash-linear-attention==0.5.0"
+$PIP -c /tmp/constraints.txt "flash-linear-attention" || \
+  $PIP -c /tmp/constraints.txt "fla-core==0.5.0" "flash-linear-attention==0.5.0"
 
 python3 -c "import sthiti, transformers; print('sthiti:', sthiti.__version__, 'transformers:', transformers.__version__)"
 python3 -c "import fla; print('fla:', getattr(fla, '__version__', 'installed'))" || echo "WARNING: fla not installed (Qwen3.5 will be slower)"
