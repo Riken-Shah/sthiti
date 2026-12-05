@@ -73,7 +73,8 @@ def learn(model, tokenizer, item: Union[Dict, str], **options) -> List[Learned]:
 
     Options, used on the first item and kept in `config.sthiti`: layer (default a fifth of the way up), system (the
     system prompt facts are learned and asked under; default none), steps (20), negatives (texts the neurons must
-    stay silent on; default WikiText-103 and PopQA), cache_dir.
+    stay silent on; default WikiText-103 and PopQA), cache_dir, pad_all_layers (default True; False keeps only the
+    learning layer widened in VRAM until `sync_layers(model)` is called).
     """
     if isinstance(item, str):
         item = json.loads(item)
@@ -82,6 +83,96 @@ def learn(model, tokenizer, item: Union[Dict, str], **options) -> List[Learned]:
         if not item.get("question") and item.get("text"):
             return st.read(model, tokenizer, str(item["text"]))
         return [st.learn(model, tokenizer, item)]
+
+
+def learn_batch(
+    model,
+    tokenizer,
+    items: List[Union[Dict, str]],
+    *,
+    fit_batch: int = 16,
+    **options,
+) -> List[Learned]:
+    """Learn a batch of items together (batched key extraction, ceiling check, and value fitting; no replay)."""
+    parsed = [json.loads(it) if isinstance(it, str) else dict(it) for it in items]
+    if not parsed:
+        return []
+    st = _state(model, tokenizer, options)
+    with st.lock:
+        return st.learn_batch(model, tokenizer, parsed, fit_batch=fit_batch)
+
+
+def sync_layers(model) -> int:
+    """Pad all non-learning feed-forward layers with zeros to match the learning layer before `save_pretrained`."""
+    cfg = getattr(model.config, KEY, None)
+    if not cfg:
+        return 0
+    layers = M.decoder_layers(model)
+    ffns = [M.find_ffn(b) for b in layers]
+    _, (g_learn, _, _) = dense_triple(ffns[int(cfg["layer"])])
+    target = g_learn.out_features
+    padded = 0
+    for f in ffns:
+        _, (g, _, _) = dense_triple(f)
+        diff = target - g.out_features
+        if diff > 0:
+            grow(f, diff)
+            padded += 1
+    M.text_config(model).intermediate_size = target
+    return padded
+
+
+def save_delta(model, path: str) -> str:
+    """Save only `config.sthiti` and the single learning layer's added neuron slice (compact & fast on 24 GB GPUs)."""
+    from safetensors.torch import save_file
+
+    cfg = getattr(model.config, KEY, None)
+    if not cfg:
+        raise ValueError("model has no sthiti state to save")
+    layers = M.decoder_layers(model)
+    ffn = M.find_ffn(layers[int(cfg["layer"])])
+    _, (g, u, d) = dense_triple(ffn)
+    w0 = int(cfg["base_width"])
+    tensors = {
+        "gate_extra": g.weight[w0:].detach().cpu().contiguous(),
+        "up_extra": u.weight[w0:].detach().cpu().contiguous(),
+        "down_extra": d.weight[:, w0:].detach().cpu().contiguous(),
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    save_file(tensors, tmp, metadata={"sthiti": json.dumps(cfg)})
+    os.replace(tmp, path)
+    return path
+
+
+def load_delta(model, tokenizer, path: str, **options):
+    """Restore a compact delta saved by `save_delta` onto a fresh base model without padding other layers."""
+    from safetensors import safe_open
+
+    with safe_open(path, "pt") as f:
+        meta = f.metadata()
+        cfg = json.loads(meta["sthiti"])
+        ge = f.get_tensor("gate_extra")
+        ue = f.get_tensor("up_extra")
+        de = f.get_tensor("down_extra")
+
+    layers = M.decoder_layers(model)
+    ffn = M.find_ffn(layers[int(cfg["layer"])])
+    _, (g, u, d) = dense_triple(ffn)
+    w0 = int(cfg["base_width"])
+    extra = ge.shape[0]
+    if g.out_features < w0 + extra:
+        grow(ffn, w0 + extra - g.out_features)
+        _, (g, u, d) = dense_triple(ffn)
+    with torch.no_grad():
+        g.weight[w0 : w0 + extra].copy_(ge.to(g.weight.device, g.weight.dtype))
+        u.weight[w0 : w0 + extra].copy_(ue.to(u.weight.device, u.weight.dtype))
+        d.weight[:, w0 : w0 + extra].copy_(de.to(d.weight.device, d.weight.dtype))
+    model.config.sthiti = cfg
+    opts = dict(options)
+    opts.setdefault("pad_all_layers", False)
+    _state(model, tokenizer, opts)
+    return model
 
 
 def facts(model) -> List[Dict]:
@@ -101,9 +192,12 @@ def stats(model) -> Dict:
     """Counts and sizes: subjects, facts, how many are on, the extra neurons per layer, and seconds per fact."""
     cfg = getattr(model.config, KEY, None) or {}
     width = M.text_config(model).intermediate_size
+    st = _STATES.get(model)
+    if st is not None:
+        _, (g, _, _) = dense_triple(st.ffn)
+        width = max(width, g.out_features)
     out = {"subjects": len(cfg.get("subjects", [])), "facts": len(facts(model)), "layer": cfg.get("layer"),
            "added_neurons_per_layer": width - cfg.get("base_width", width), "progress": cfg.get("progress", 0)}
-    st = _STATES.get(model)
     if st is not None and st.memory.n:
         on = int(st.memory.active().sum())
         out.update({"on": on, "switched_off": st.memory.n - on,
@@ -143,7 +237,8 @@ class _State:
         self.layer = int(cfg["layer"])
         self.ffns = [M.find_ffn(b) for b in layers]
         self.ffn, self.block = self.ffns[self.layer], layers[self.layer]
-        _check(self.ffns, tc)
+        self.pad_all_layers = bool(options.get("pad_all_layers", True))
+        _check(self.ffns, tc, learn_layer=self.layer if not self.pad_all_layers else None)
         self.d = M.hidden_size(model)
         self.system = cfg.get("system")
         self.negatives = options.get("negatives")
@@ -207,12 +302,17 @@ class _State:
             return cfg["free"].pop(0)
         slot = cfg["slots"]
         tc = M.text_config(model)
-        capacity = (tc.intermediate_size - cfg["base_width"]) // 2
-        if slot >= capacity:                                   # widen every layer, in steps of a quarter or 64 slots
+        _, (g, _, _) = dense_triple(self.ffn)
+        cur_width = g.out_features
+        capacity = (cur_width - cfg["base_width"]) // 2
+        if slot >= capacity:                                   # widen in steps of a quarter or 64 slots
             extra = 2 * max(64, capacity // 4)
-            for f in self.ffns:
-                grow(f, extra)
-            tc.intermediate_size = tc.intermediate_size + extra
+            if self.pad_all_layers:
+                for f in self.ffns:
+                    grow(f, extra)
+                tc.intermediate_size = cur_width + extra
+            else:
+                grow(self.ffn, extra)
         cfg["slots"] = slot + 1
         return slot
 
@@ -252,7 +352,7 @@ class _State:
         pos = [M.subject_last_token(tok, p, s, w) for p, (s, w) in zip(prompts, words)]
         return M.ffn_inputs_at(model, tok, self.ffn, prompts, pos).to(self.memory.device) - self.mu
 
-    def _fit(self, model, tok, rows) -> Dict[int, tuple]:
+    def _fit(self, model, tok, rows, batch: int = 16) -> Dict[int, tuple]:
         mem = self.memory
         rows = list(rows)
         if not rows:
@@ -262,7 +362,6 @@ class _State:
                   [(w, f["answer"]) for f in mem.entries[i]["facts"]
                    for w in [f["question"], "Answer briefly. " + f["question"]] + list(f.get("rephrasings", []))])
                  for i in rows]
-        batch = 16
         trainable = [p for p in model.parameters() if p.requires_grad]   # only the value is fitted
         for p in trainable:
             p.requires_grad_(False)
@@ -328,6 +427,97 @@ class _State:
         note = "" if bool(active[i]) else "switched off: cannot be told apart from %s" % self._blocker(i)
         lb, la = losses.get(i, (float("nan"), float("nan")))
         return Learned(subj, q, a, bool(active[i]), note, lb, la, lost, dt, item.get("source"))
+
+    def learn_batch(self, model, tok, items: List[Dict], fit_batch: int = 16) -> List[Learned]:
+        """Learn a batch of QA items together (batched keys, ceilings, and value fitting; text items delegated)."""
+        out: List[Optional[Learned]] = []
+        qa_entries: List[tuple] = []
+        for item in items:
+            if not item.get("question") and item.get("text"):
+                out.extend(self.read(model, tok, str(item["text"])))
+                continue
+            q, a = str(item.get("question") or "").strip(), str(item.get("answer") or "").strip()
+            if not q or not a:
+                raise ValueError("an item needs a question and an answer (or a text)")
+            subj = str(item.get("subject") or "").strip() or _subject_of(model, tok, q)
+            reph = [str(r).strip() for r in (item.get("rephrasings") or []) if str(r).strip()]
+            for w in [q] + reph:
+                if subj.lower() not in w.lower():
+                    raise ValueError("the subject %r must appear in every wording; it is not in %r" % (subj, w))
+            pos = len(out)
+            out.append(None)
+            qa_entries.append((pos, subj, q, a, reph, item.get("source")))
+
+        if not qa_entries:
+            return [r for r in out if r is not None]
+
+        t0 = time.perf_counter()
+        cal = self.calibration(model, tok)
+        mem, mu = self.memory, self.mu
+        before = mem.active().clone()
+
+        word_pairs = []
+        word_meta = []  # (entry_idx, is_primary)
+        touched_order = []
+        touched_set = set()
+        entry_map = []
+
+        for pos, subj, q, a, reph, src in qa_entries:
+            i = mem.find(subj)
+            if i is None:
+                slot = self._slot(model)
+                i = mem.add_entry(subj)
+                mem.entries[i]["slot"] = slot
+            fact = {"question": q, "answer": a, "rephrasings": reph}
+            if src:
+                fact["source"] = src
+            mem.entries[i]["facts"].append(fact)
+            if i not in touched_set:
+                touched_set.add(i)
+                touched_order.append(i)
+            words = list(dict.fromkeys([q] + reph[:1]))
+            for k_w, w in enumerate(words):
+                word_pairs.append((subj, w))
+                word_meta.append((i, k_w == 0))
+            entry_map.append((pos, i, subj, q, a, src))
+
+        kc_all = self._keys(model, tok, word_pairs)
+        new_rows: List[int] = []
+        for row_idx, (i, is_primary) in enumerate(word_meta):
+            if is_primary:
+                mem.T_sum[i] += kc_all[row_idx]
+                mem.T_cnt[i] += 1
+            new_rows.extend(mem.add_keys(i, kc_all[row_idx : row_idx + 1]))
+
+        idx_t = torch.tensor(touched_order, dtype=torch.long, device=mem.device)
+        mem.W[idx_t] = cal.solve(mem.T_sum[idx_t] / mem.T_cnt[idx_t, None].clamp(min=1))
+        for i in touched_order:
+            mem.lo[i] = (mem.own_keys(i) @ mem.W[i]).min()
+        mem.hi_base[idx_t] = cal.ceiling(
+            mem.W[idx_t], [mem.entries[i]["subject"] for i in touched_order], mu
+        ).to(mem.device)
+
+        raised = mem.update_ceilings(touched_order, new_rows)
+        active = mem.active()
+        to_fit = [i for i in touched_order if bool(active[i])]
+        losses = self._fit(model, tok, to_fit, batch=fit_batch) if to_fit else {}
+        self.write(sorted(set(touched_order) | set(raised)))
+
+        lost = sorted(
+            mem.entries[j]["subject"]
+            for j in raised
+            if j < len(before) and bool(before[j]) and not bool(active[j])
+        )
+        dt = time.perf_counter() - t0
+        self.seconds += dt
+        self.learned += len(qa_entries)
+        per_item = dt / max(1, len(qa_entries))
+        for idx_e, (pos, i, subj, q, a, src) in enumerate(entry_map):
+            is_on = bool(active[i])
+            note = "" if is_on else "switched off: cannot be told apart from %s" % self._blocker(i)
+            lb, la = losses.get(i, (float("nan"), float("nan")))
+            out[pos] = Learned(subj, q, a, is_on, note, lb, la, lost if idx_e == 0 else [], per_item, src)
+        return [r for r in out if r is not None]
 
     def read(self, model, tok, text: str) -> List[Learned]:
         sents = sentences(text)
@@ -413,7 +603,7 @@ class _State:
         log.info("%d subjects ready to keep learning in %.1f s", n, time.perf_counter() - t0)
 
 
-def _check(ffns, tc) -> None:
+def _check(ffns, tc, learn_layer: Optional[int] = None) -> None:
     act = str(getattr(tc, "hidden_act", getattr(tc, "hidden_activation", ""))).lower()
     width = getattr(tc, "intermediate_size", None)
     if act not in ("silu", "swish") or not isinstance(width, int):
@@ -421,7 +611,7 @@ def _check(ffns, tc) -> None:
                                   "Mistral and similar); this model has activation %r" % act)
     for k, f in enumerate(ffns):
         names, mods = dense_triple(f)
-        if names is None or mods[0].out_features != width:
+        if names is None or (k != learn_layer and mods[0].out_features != width):
             raise NotImplementedError("sthiti writes into dense gated feed-forward layers; layer %d of this model is "
                                       "%s" % (k, type(f).__name__))
 

@@ -1,10 +1,13 @@
-"""The `sthiti` command: learn a stream of JSON lines into a model, saved as a plain transformers checkpoint.
+"""The `sthiti` command: learn a stream of JSON lines into a model, evaluate it, or serve it over HTTP.
 
     sthiti learn Qwen/Qwen3.5-0.8B --out ./with-facts < facts.jsonl    # {"question": ..., "answer": ...} per line
     sthiti learn ./with-facts --file more.jsonl                        # keep learning; rerun the same to resume
-    sthiti ask    ./with-facts "Where was Lotte Tarraen born?"
-    sthiti facts  ./with-facts
-    sthiti forget ./with-facts "Lotte Tarraen"
+    sthiti ask        ./with-facts "Where was Lotte Tarraen born?"
+    sthiti facts      ./with-facts
+    sthiti forget     ./with-facts "Lotte Tarraen"
+    sthiti perplexity Qwen/Qwen3.5-0.8B --n-docs 50
+    sthiti eval       ./with-facts --perplexity
+    sthiti serve      Qwen/Qwen3.5-0.8B --port 8000
 """
 
 from __future__ import annotations
@@ -71,6 +74,36 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("subject")
     p.add_argument("--out")
     p.add_argument("--device")
+
+    p = sub.add_parser("perplexity", help="compute perplexity on custom texts or WikiText-103")
+    p.add_argument("model")
+    p.add_argument("--text", action="append", help="text to score (repeatable)")
+    p.add_argument("--file", help="text file (one text per line) or JSONL with a 'text' field")
+    p.add_argument("--n-docs", type=int, default=50, help="WikiText-103 paragraphs when no text/file is given")
+    p.add_argument("--max-len", type=int, default=256)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--per-text", action="store_true", help="include per-text perplexity breakdown")
+    p.add_argument("--device")
+
+    p = sub.add_parser("eval", help="evaluate learned/custom facts, perplexity, and/or MMLU")
+    p.add_argument("model")
+    p.add_argument("--file", help="JSONL file of eval items: {\"question\", \"answer\" or \"refs\"}")
+    p.add_argument("--perplexity", action="store_true", help="also measure WikiText-103 perplexity")
+    p.add_argument("--n-docs", type=int, default=50, help="WikiText-103 paragraphs for --perplexity")
+    p.add_argument("--max-len", type=int, default=256)
+    p.add_argument("--mmlu", action="store_true", help="also evaluate on MMLU")
+    p.add_argument("--n-mmlu", type=int, default=100)
+    p.add_argument("--max-new-tokens", type=int, default=32)
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--device")
+
+    p = sub.add_parser("serve", help="serve a model over an OpenAI-compatible streamable HTTP API")
+    p.add_argument("model", help="a Hugging Face model name or a local checkpoint")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--save-dir", help="directory for checkpoint saves from API calls")
+    p.add_argument("--system", help="default system prompt")
+    p.add_argument("--device")
     args = ap.parse_args(argv)
 
     from . import core
@@ -123,6 +156,64 @@ def main(argv: Optional[List[str]] = None) -> None:
         model, tok = _load(args.model, args.device)
         print("forgotten" if core.forget(model, tok, args.subject) else "no such subject")
         _save(model, tok, args.out or args.model)
+    elif args.cmd == "perplexity":
+        from . import eval as E
+
+        texts = list(args.text or [])
+        if args.file:
+            for line in _lines(args.file):
+                raw = line.strip()
+                if raw.startswith("{"):
+                    try:
+                        obj = json.loads(raw)
+                        if isinstance(obj, dict) and "text" in obj:
+                            texts.append(str(obj["text"]))
+                            continue
+                    except json.JSONDecodeError:
+                        pass
+                texts.append(raw)
+        model, tok = _load(args.model, args.device)
+        res = E.perplexity(
+            model,
+            tok,
+            texts=texts or None,
+            n_docs=args.n_docs,
+            max_len=args.max_len,
+            batch_size=args.batch_size,
+            per_text=args.per_text,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif args.cmd == "eval":
+        from . import eval as E
+
+        items = [json.loads(line) for line in _lines(args.file)] if args.file else None
+        model, tok = _load(args.model, args.device)
+        res = E.evaluate(
+            model,
+            tok,
+            items=items,
+            run_perplexity=args.perplexity,
+            n_wiki=args.n_docs,
+            max_len=args.max_len,
+            run_mmlu=args.mmlu,
+            n_mmlu=args.n_mmlu,
+            max_new_tokens=args.max_new_tokens,
+            batch_size=args.batch_size,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif args.cmd == "serve":
+        try:
+            from . import server as S
+        except ImportError as exc:
+            sys.exit('serving requires the serve extra: pip install -e ".[serve]" (%s)' % exc)
+        S.serve(
+            args.model,
+            host=args.host,
+            port=args.port,
+            device=args.device,
+            save_dir=args.save_dir,
+            system=args.system,
+        )
 
 
 if __name__ == "__main__":

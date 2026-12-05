@@ -97,9 +97,9 @@ def ask(model, tok, questions, batch=128):
     return [o.strip().split("\n")[0].strip() for o in out]
 
 
-def acc(model, tok, questions, refs):
+def acc(model, tok, questions, refs, batch=128):
     pairs = [(q, r) for q, r in zip(questions, refs) if q]
-    out = ask(model, tok, [q for q, _ in pairs])
+    out = ask(model, tok, [q for q, _ in pairs], batch=batch)
     return round(sum(matches(a, [r]) for a, (_, r) in zip(out, pairs)) / max(1, len(pairs)), 4)
 
 
@@ -133,17 +133,32 @@ def main():
     ap.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
     ap.add_argument("--out", default=os.path.join(HERE, "runs", "stream_q08"))
     ap.add_argument("--n", type=int, default=10000)
+    ap.add_argument("--stop_at", type=int, default=None, help="pause after this many rows (allows 10K -> 20K -> 30K milestones from one pre-screened stream)")
     ap.add_argument("--eval_every", type=int, default=1000)
     ap.add_argument("--general_every", type=int, default=5000)
     ap.add_argument("--checkpoint_every", type=int, default=1000)
     ap.add_argument("--sample", type=int, default=1000)
     ap.add_argument("--max_answer_words", type=int, default=8)
     ap.add_argument("--n_loc", type=int, default=1000)
+    ap.add_argument("--batch", type=int, default=1, help="facts learned per batch (1 = exact 1-by-1; 50 = ~5-8x faster)")
+    ap.add_argument("--fit_batch", type=int, default=16, help="value-fitting micro-batch size")
+    ap.add_argument("--eval_batch", type=int, default=128, help="eval generation batch size (use 64 on 24 GB GPUs)")
+    ap.add_argument("--steps", type=int, default=20, help="Adam steps per value fit (20 = default, 10 = ~1.8x faster)")
+    ap.add_argument("--lr_rel", type=float, default=0.1, help="relative step size for value fit (0.15 with steps=10)")
+    ap.add_argument("--single_layer", action="store_true", help="only widen learning layer in VRAM + save compact delta (fits 24 GB GPUs up to 30K+)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     ckpt = os.path.join(args.out, "model")
+    delta_path = os.path.join(args.out, "sthiti_delta.safetensors")
     rows_path, loc_path = os.path.join(args.out, "rows.jsonl"), os.path.join(args.out, "locality.json")
     rpath = os.path.join(args.out, "results.json")
+    learn_opts = {"steps": args.steps, "lr_rel": args.lr_rel, "pad_all_layers": not args.single_layer}
+
+    def save_ckpt(model, tok):
+        if args.single_layer:
+            sthiti.save_delta(model, delta_path)
+        else:
+            checkpoint(model, tok, ckpt)
 
     if os.path.exists(rows_path) and os.path.exists(rpath):
         with open(rows_path) as f:
@@ -152,7 +167,11 @@ def main():
             loc = json.load(f)
         with open(rpath) as f:
             rec = json.load(f)
-        model, tok = load(ckpt if os.path.exists(ckpt) else args.model)
+        if args.single_layer and os.path.exists(delta_path):
+            model, tok = load(args.model)
+            sthiti.load_delta(model, tok, delta_path, **learn_opts)
+        else:
+            model, tok = load(ckpt if os.path.exists(ckpt) else args.model)
         done = (getattr(model.config, "sthiti", None) or {}).get("progress", 0)
         rec.setdefault("resumed_at", []).append(done)
         log("resuming after", done, "rows")
@@ -207,18 +226,42 @@ def main():
     rng = random.Random(len(rec.get("resumed_at", [])))
     times = rec.setdefault("seconds", [])[:done]
     rec["seconds"] = times
+    target = min(len(rows), args.stop_at) if args.stop_at else len(rows)
     t_last = time.perf_counter()
-    for k in range(done, len(rows)):
-        r = rows[k]
-        try:
-            res = sthiti.learn(model, tok, {"question": r["question"], "answer": r["answer"], "subject": r["subject"]})
-            times.append(round(res[0].seconds, 4))
-        except (ValueError, KeyError) as e:
-            times.append(None)
-            log("row %d skipped: %s" % (k, e))
-        model.config.sthiti["progress"] = k + 1
-        n = k + 1
-        if n % 250 == 0:
+    step = max(1, int(args.batch))
+    k = done
+    while k < target:
+        next_eval = ((k // args.eval_every) + 1) * args.eval_every
+        next_ckpt = ((k // args.checkpoint_every) + 1) * args.checkpoint_every
+        end = min(target, k + step, next_eval, next_ckpt)
+        chunk = rows[k:end]
+        if len(chunk) == 1:
+            r = chunk[0]
+            try:
+                res = sthiti.learn(
+                    model, tok, {"question": r["question"], "answer": r["answer"], "subject": r["subject"]}, **learn_opts
+                )
+                times.append(round(res[0].seconds, 4))
+            except (ValueError, KeyError) as e:
+                times.append(None)
+                log("row %d skipped: %s" % (k, e))
+        else:
+            batch_items = [{"question": r["question"], "answer": r["answer"], "subject": r["subject"]} for r in chunk]
+            try:
+                res = sthiti.learn_batch(model, tok, batch_items, fit_batch=args.fit_batch, **learn_opts)
+                times.extend(round(r.seconds, 4) for r in res)
+            except (ValueError, KeyError):
+                for idx_c, it in enumerate(batch_items):
+                    try:
+                        res = sthiti.learn(model, tok, it, **learn_opts)
+                        times.append(round(res[0].seconds, 4))
+                    except (ValueError, KeyError) as e:
+                        times.append(None)
+                        log("row %d skipped: %s" % (k + idx_c, e))
+        n = end
+        k = end
+        model.config.sthiti["progress"] = n
+        if n % 250 == 0 or (step >= 250 and n % step == 0):
             st = sthiti.stats(model)
             w = [t for t in times[-250:] if t]
             log(
@@ -233,22 +276,23 @@ def main():
                 )
             )
         if n % args.checkpoint_every == 0:
-            checkpoint(model, tok, ckpt)
-        if n % args.eval_every and n != len(rows):
+            save_ckpt(model, tok)
+        if n % args.eval_every and n != target:
             continue
         t0 = time.perf_counter()
         w0 = max(0, n - args.eval_every)
         win, early = rows[w0:n], rows[:w0]
         sample = rng.sample(early, min(args.sample, len(early))) if early else []
-        loc_now = ask(model, tok, [x["q"] for x in loc])
+        eb = args.eval_batch
+        loc_now = ask(model, tok, [x["q"] for x in loc], batch=eb)
         ev = {
             "facts": n,
-            "window_taught": acc(model, tok, [x["question"] for x in win], [x["answer"] for x in win]),
-            "window_rephrase": acc(model, tok, [x["rephrase"] for x in win], [x["answer"] for x in win]),
-            "window_persona": acc(model, tok, [x["persona"] for x in win], [x["answer"] for x in win]),
-            "earlier_taught": acc(model, tok, [x["question"] for x in sample], [x["answer"] for x in sample])
+            "window_taught": acc(model, tok, [x["question"] for x in win], [x["answer"] for x in win], batch=eb),
+            "window_rephrase": acc(model, tok, [x["rephrase"] for x in win], [x["answer"] for x in win], batch=eb),
+            "window_persona": acc(model, tok, [x["persona"] for x in win], [x["answer"] for x in win], batch=eb),
+            "earlier_taught": acc(model, tok, [x["question"] for x in sample], [x["answer"] for x in sample], batch=eb)
             if sample else None,
-            "earlier_rephrase": acc(model, tok, [x["rephrase"] for x in sample], [x["answer"] for x in sample])
+            "earlier_rephrase": acc(model, tok, [x["rephrase"] for x in sample], [x["answer"] for x in sample], batch=eb)
             if sample else None,
             "locality_kept": round(sum(matches(a, [x["a"]]) for a, x in zip(loc_now, loc)) / max(1, len(loc)), 4),
             "locality_unchanged": round(sum(a == x["base"] for a, x in zip(loc_now, loc)) / max(1, len(loc)), 4),
@@ -257,7 +301,7 @@ def main():
             "seconds_per_fact_window": round(sum(t for t in times[w0:n] if t) / max(1, n - w0), 4),
             "wall_seconds_window": round(time.perf_counter() - t_last, 1),
         }  # fmt: skip
-        if n % args.general_every == 0 or n == len(rows):
+        if n % args.general_every == 0 or n == target:
             ev["general"] = general(model, tok)
         ev["eval_seconds"] = round(time.perf_counter() - t0, 1)
         torch.cuda.empty_cache()
@@ -266,13 +310,19 @@ def main():
         log("eval", json.dumps({x: y for x, y in ev.items() if x != "stats"}))
         t_last = time.perf_counter()
 
-    checkpoint(model, tok, ckpt)
+    save_ckpt(model, tok)
+    if target < len(rows):
+        log("MILESTONE_DONE", json.dumps({"progress": target, "stream_total": len(rows), "stats": sthiti.stats(model)}))
+        return
     probe = random.Random(2).sample(rows, min(1000, len(rows)))
-    final = {"questions": [r["question"] for r in probe], "answers": ask(model, tok, [r["question"] for r in probe])}
+    final = {"questions": [r["question"] for r in probe], "answers": ask(model, tok, [r["question"] for r in probe], batch=args.eval_batch)}
     save_json(final, os.path.join(args.out, "final_answers.json"))
-    size = sum(os.path.getsize(os.path.join(ckpt, x)) for x in os.listdir(ckpt))
+    if args.single_layer:
+        size = os.path.getsize(delta_path)
+    else:
+        size = sum(os.path.getsize(os.path.join(ckpt, x)) for x in os.listdir(ckpt))
     rec["final"] = {"facts": len(rows), "stats": sthiti.stats(model), "checkpoint_gb": round(size / 1e9, 2),
-                    "all_taught_sample": acc(model, tok, final["questions"], [r["answer"] for r in probe])}  # fmt: skip
+                    "all_taught_sample": acc(model, tok, final["questions"], [r["answer"] for r in probe], batch=args.eval_batch)}  # fmt: skip
     save_json(rec, rpath)
     log("STREAM_DONE", json.dumps(rec["final"]))
 

@@ -11,8 +11,24 @@
     model.save_pretrained("qwen-with-facts")      # loads again with AutoModelForCausalLM, facts included
 """
 
-from .core import Learned, facts, forget, learn, stats
+from .core import Learned, facts, forget, learn, learn_batch, load_delta, save_delta, stats, sync_layers
+from .eval import evaluate, evaluate_facts, evaluate_mmlu, perplexity
 
 __version__ = "2.1.0"
 
-__all__ = ["learn", "facts", "forget", "stats", "Learned", "__version__"]
+__all__ = [
+    "learn",
+    "learn_batch",
+    "sync_layers",
+    "save_delta",
+    "load_delta",
+    "facts",
+    "forget",
+    "stats",
+    "Learned",
+    "perplexity",
+    "evaluate",
+    "evaluate_facts",
+    "evaluate_mmlu",
+    "__version__",
+]
